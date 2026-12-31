@@ -17,6 +17,7 @@ try {
 catch {
 }
 NOTES_FILE := NOTES_DIR "\notes.md"
+NOTE_HEADING := "## (\d{4}-\d{2}-\d{2} \d{2}:\d{2})"
 A_FileEncoding := "UTF-8"
 
 ; 启动时确保目录和文件存在
@@ -476,11 +477,12 @@ QuickCancel(*) {
 MainWin := ""
 MainLV := ""
 MainSearch := ""
-MainEntries := []
-MainMap := []
+MainEmpty := ""
+MainMap := Map()
+OnMessage(0x100, MainListKeyMsg)
 
 MainList() {
-    global MainWin, MainLV, MainSearch
+    global MainWin, MainLV, MainSearch, MainEmpty
     if MainWin {
         MainWin.Show()
         RefreshList()
@@ -496,11 +498,13 @@ MainList() {
     MainSearch.OnEvent("Change", (*) => RefreshList())
     MainLV := MainWin.Add("ListView", "w560 h320 +Grid +LV0x10000", ["时间", "内容"])
     MainLV.OnEvent("DoubleClick", (lv, row) => ViewNote(row))
-    MainWin.Add("Button", "w80", "新增").OnEvent("Click", (*) => QuickNote())
-    MainWin.Add("Button", "w80 x+8", "查看").OnEvent("Click", (*) => ViewSelected())
-    MainWin.Add("Button", "w80 x+8", "删除").OnEvent("Click", (*) => DeleteSelected())
-    MainWin.Add("Button", "w80 x+8", "刷新").OnEvent("Click", (*) => RefreshList())
-    MainWin.Add("Button", "w80 x+8", "关闭").OnEvent("Click", (*) => MainWin.Hide())
+    MainWin.Add("Button", "x70 y380 w80", "新增").OnEvent("Click", (*) => QuickNote())
+    MainWin.Add("Button", "x158 y380 w80", "查看").OnEvent("Click", (*) => ViewSelected())
+    MainWin.Add("Button", "x246 y380 w80", "复制").OnEvent("Click", CopySelectedNote)
+    MainWin.Add("Button", "x334 y380 w80", "删除").OnEvent("Click", (*) => DeleteSelected())
+    MainWin.Add("Button", "x422 y380 w80", "刷新").OnEvent("Click", (*) => RefreshList())
+    MainWin.Add("Button", "x510 y380 w80", "关闭").OnEvent("Click", (*) => MainWin.Hide())
+    MainEmpty := MainWin.Add("Text", "x558 y16 w72 h18 c595959 Hidden")
     MainWin.OnEvent("Close", (*) => MainWin.Hide())
     MainWin.OnEvent("Escape", (*) => MainWin.Hide())
     MainWin.Show()
@@ -509,22 +513,114 @@ MainList() {
 }
 
 RefreshList() {
-    global MainLV, MainSearch, MainEntries, MainMap
+    global MainLV, MainSearch, MainEmpty, MainMap, NOTES_FILE
     if !MainLV
         return
-    MainEntries := ParseNotes()
-    query := Trim(MainSearch.Value)
-    MainMap := []
-    MainLV.Delete()
-    for i, e in MainEntries {
-        preview := PreviewText(e.body)
-        if query != "" && !InStr(e.time, query) && !InStr(e.body, query)
-            continue
-        MainMap.Push(i)
-        MainLV.Add("", e.time, preview)
+    wasCritical := A_IsCritical
+    Critical("On")
+    try {
+        path := NOTES_FILE
+        try content := FileExist(path) ? FileRead(path, "UTF-8") : ""
+        catch OSError
+            return
+        snapshot := {path: path, text: content}
+        query := Trim(MainSearch.Value)
+        selected := NoteAtRow(MainLV.GetNext(0))
+        MainMap := Map()
+        MainLV.Delete()
+        for entry in ParseNotes(content) {
+            match := query = "" ? 0 : InStr(entry.body, query)
+            if query != "" && !match && !InStr(entry.time, query)
+                continue
+            row := MainLV.Add("", entry.time, PreviewText(entry.body, match, StrLen(query)))
+            MainMap[ListItemId(row)] := {snapshot: snapshot, entry: entry}
+        }
+        MainLV.ModifyCol(1, 120)
+        MainLV.ModifyCol(2, 430)
+        MainEmpty.Text := query = "" ? "暂无笔记" : "无匹配笔记"
+        MainEmpty.Visible := MainLV.GetCount() = 0
+        if row := FindResultRow(selected)
+            SelectResult(row)
+    } finally {
+        Critical(wasCritical)
     }
-    MainLV.ModifyCol(1, 120)
-    MainLV.ModifyCol(2, 430)
+}
+
+MainListKeyMsg(key, lParam, msg, hwnd) {
+    global MainSearch, MainLV
+    if !MainLV || (key != 0x28 && key != 0x0D && key != 0x43)
+        return
+    if GetKeyState("Alt") || GetKeyState("Shift") || GetKeyState("LWin") || GetKeyState("RWin")
+        return
+    if GetKeyState("Ctrl") {
+        if key = 0x43 && hwnd = MainLV.Hwnd {
+            if !(lParam & 0x40000000)
+                CopySelectedNote()
+            return 0
+        }
+        return
+    }
+    if key = 0x28 && hwnd = MainSearch.Hwnd && MainLV.GetCount() && !SearchIsComposing(hwnd) {
+        row := MainLV.GetNext(0)
+        SelectResult(row ? row : 1)
+        MainLV.Focus()
+        return 0
+    }
+    if key = 0x0D && hwnd = MainLV.Hwnd {
+        if !(lParam & 0x40000000) && (row := MainLV.GetNext(0))
+            ViewNote(row)
+        return 0
+    }
+}
+
+SearchIsComposing(hwnd) {
+    context := DllCall("imm32\ImmGetContext", "Ptr", hwnd, "Ptr")
+    if !context
+        return false
+    try return DllCall("imm32\ImmGetCompositionStringW", "Ptr", context, "UInt", 0x8,
+        "Ptr", 0, "UInt", 0, "Int") > 0
+    finally DllCall("imm32\ImmReleaseContext", "Ptr", hwnd, "Ptr", context)
+}
+
+ListItemId(row) {
+    global MainLV
+    ; LVM_MAPINDEXTOID 的标识跟随列表项，点击列标题排序后不随行号变化。
+    return DllCall("SendMessageW", "Ptr", MainLV.Hwnd, "UInt", 0x10B4,
+        "UPtr", row - 1, "Ptr", 0, "UInt")
+}
+
+NoteAtRow(row) {
+    global MainLV, MainMap
+    if row < 1 || row > MainLV.GetCount()
+        return 0
+    id := ListItemId(row)
+    return id = 0xFFFFFFFF ? 0 : MainMap.Get(id, 0)
+}
+
+FindResultRow(target, body := unset) {
+    global MainLV, MainMap
+    if !target
+        return 0
+    expected := IsSet(body) ? body : target.entry.body
+    prefixLength := target.entry.bodyStart - 1
+    for id, result in MainMap {
+        if result.entry.start != target.entry.start || !(result.entry.body == expected)
+            continue
+        ; 刷新后只恢复能确认仍在同一文件位置的笔记。
+        if result.snapshot != target.snapshot && (result.snapshot.path != target.snapshot.path
+            || !(SubStr(result.snapshot.text, 1, prefixLength) == SubStr(target.snapshot.text, 1, prefixLength)))
+            return 0
+        ; LVM_MAPIDTOINDEX 返回排序后当前的零基行号。
+        return DllCall("SendMessageW", "Ptr", MainLV.Hwnd, "UInt", 0x10B5,
+            "UPtr", id, "Ptr", 0, "Int") + 1
+    }
+    return 0
+}
+
+SelectResult(row) {
+    global MainLV
+    MainLV.Modify(0, "-Select")
+    MainLV.Modify(row, "Select Focus Vis")
 }
 
 ViewSelected() {
@@ -537,27 +633,46 @@ ViewSelected() {
     ViewNote(row)
 }
 
+CopySelectedNote(*) {
+    global MainLV
+    target := NoteAtRow(MainLV.GetNext(0))
+    if !target {
+        TrayTip("请先选择一条笔记", "复制笔记")
+        return
+    }
+    body := target.entry.body
+    if body = "" {
+        TrayTip("这条笔记没有正文", "复制笔记")
+        return
+    }
+    try A_Clipboard := StrReplace(body, "`n", "`r`n")
+    catch Error {
+        TrayTip("暂时无法写入剪贴板，请重试", "复制笔记")
+        return
+    }
+    TrayTip("已复制笔记正文", "复制笔记")
+}
+
 ViewNote(row) {
-    global MainMap, MainEntries
-    if row < 1 || row > MainMap.Length
-        return
-    idx := MainMap[row]
-    if idx < 1 || idx > MainEntries.Length
-        return
-    ShowDetail(idx, MainEntries[idx])
+    if target := NoteAtRow(row) {
+        SelectResult(row)
+        ShowDetail(target)
+    }
 }
 
 ; ================= 笔记详情（查看 / 编辑 / 删除） =================
 DetailWin := ""
 DetailEdit := ""
-DetailIdx := 0
+DetailTarget := 0
 
-ShowDetail(idx, entry) {
-    global DetailWin, DetailEdit, DetailIdx, DetailTimeText, DetailBtnSave, DetailBtnDelete, DetailBtnClose
-    DetailIdx := idx
+ShowDetail(target) {
+    global DetailWin, DetailEdit, DetailTarget, DetailTimeText, DetailBtnSave, DetailBtnDelete, DetailBtnClose
+    DetailTarget := target
+    entry := target.entry
     if DetailWin {
-        DetailWin.Show()
+        DetailTimeText.Text := "时间：" entry.time
         DetailEdit.Value := entry.body
+        DetailWin.Show()
         DetailEdit.Focus()
         return
     }
@@ -574,12 +689,30 @@ ShowDetail(idx, entry) {
     DetailBtnDelete := DetailWin.Add("Button", "w90 x+8", "删除")
     DetailBtnDelete.OnEvent("Click", DeleteDetail)
     DetailBtnClose := DetailWin.Add("Button", "w90 x+8", "关闭")
-    DetailBtnClose.OnEvent("Click", (*) => DetailWin.Hide())
-    DetailWin.OnEvent("Close", (*) => DetailWin.Hide())
-    DetailWin.OnEvent("Escape", (*) => DetailWin.Hide())
+    DetailBtnClose.OnEvent("Click", CloseDetail)
+    DetailWin.OnEvent("Close", CloseDetail)
+    DetailWin.OnEvent("Escape", (*) => SetTimer(CloseDetail, -1))
     DetailWin.OnEvent("Size", DetailSize)
     DetailWin.Show()
     DetailEdit.Focus()
+}
+
+CloseDetail(*) {
+    global DetailTarget
+    ReturnToList(FindResultRow(DetailTarget))
+}
+
+ReturnToList(row) {
+    global DetailWin, MainWin, MainLV, MainSearch
+    MainWin.Show()
+    DetailWin.Hide()
+    DllCall("SetActiveWindow", "Ptr", MainWin.Hwnd, "Ptr")
+    if row {
+        SelectResult(row)
+        MainLV.Focus()
+    } else {
+        MainSearch.Focus()
+    }
 }
 
 DetailSize(GuiObj, MinMax, Width, Height) {
@@ -599,79 +732,76 @@ DetailSize(GuiObj, MinMax, Width, Height) {
 }
 
 SaveDetail(*) {
-    global DetailWin, DetailEdit, DetailIdx, MainEntries
-    if DetailIdx < 1 || DetailIdx > MainEntries.Length {
-        MsgBox("笔记已不存在，请刷新列表", "提示", "T3 0x40000")
-        return
-    }
+    global DetailEdit, DetailTarget
     text := RTrim(DetailEdit.Value, "`r`n `t")
     if text = "" {
         MsgBox("笔记内容不能为空", "提示", "T3 0x40000")
         return
     }
-    MainEntries[DetailIdx].body := text
-    WriteNotes(MainEntries)
-    RefreshList()
-    DetailWin.Hide()
+    target := DetailTarget
+    if TryChangeNote(target, text) && DetailTarget == target
+        ReturnToList(FindResultRow(target, StrReplace(text, "`r`n", "`n")))
 }
 
 DeleteSelected() {
-    global MainLV, MainMap, MainEntries
-    row := MainLV.GetNext(0)
-    if row = 0 {
+    global MainLV
+    target := NoteAtRow(MainLV.GetNext(0))
+    if !target {
         MsgBox("请先选择一条笔记", "提示", "T3 0x40000")
         return
     }
-    if row < 1 || row > MainMap.Length
-        return
-    idx := MainMap[row]
-    if idx < 1 || idx > MainEntries.Length
-        return
     if MsgBox("确定删除这条笔记？", "删除笔记", "OKCancel 0x40000") = "OK"
-        DoDelete(idx)
+        TryChangeNote(target)
 }
 
 DeleteDetail(*) {
-    global DetailWin, DetailIdx
-    if MsgBox("确定删除这条笔记？", "删除笔记", "OKCancel 0x40000") = "OK" {
-        DoDelete(DetailIdx)
-        DetailWin.Hide()
-    }
+    global DetailTarget
+    target := DetailTarget
+    if MsgBox("确定删除这条笔记？", "删除笔记", "OKCancel 0x40000") = "OK"
+        && TryChangeNote(target) && DetailTarget == target
+        ReturnToList(0)
 }
 
-DoDelete(idx) {
-    global MainEntries
-    if idx < 1 || idx > MainEntries.Length
-        return
-    MainEntries.RemoveAt(idx)
-    WriteNotes(MainEntries)
+TryChangeNote(target, replacement := "") {
+    try {
+        wasCritical := A_IsCritical
+        Critical("On")
+        try UpdateNote(target, replacement)
+        finally Critical(wasCritical)
+    } catch as err {
+        MsgBox(err.Message, "无法更新笔记", "0x40000")
+        return false
+    }
     RefreshList()
+    return true
 }
 
 ; ================= 数据读写 =================
-ParseNotes() {
-    global NOTES_FILE
+ParseNotes(text) {
+    global NOTE_HEADING
     entries := []
-    if !FileExist(NOTES_FILE)
-        return entries
-    text := FileRead(NOTES_FILE, "UTF-8")
-    lines := StrSplit(text, "`n", "`r")
-    time := ""
+    entry := 0
     bodyLines := []
-    for line in lines {
-        if RegExMatch(line, "^## (\d{4}-\d{2}-\d{2} \d{2}:\d{2})$", &m) {
-            if time != "" {
-                entries.Push({time: time, body: JoinLines(bodyLines)})
+    pos := 1
+    limit := StrLen(text) + 1
+    for rawLine in StrSplit(text, "`n") {
+        line := Trim(rawLine, "`r")
+        nextPos := Min(pos + StrLen(rawLine) + 1, limit)
+        if RegExMatch(line, "^" NOTE_HEADING "$", &m) {
+            if entry {
+                entry.end := pos
+                entry.body := JoinLines(bodyLines)
             }
-            time := m[1]
+            entry := {time: m[1], start: pos, bodyStart: nextPos, end: limit}
+            entries.Push(entry)
             bodyLines := []
-        } else if time != "" {
+        } else if entry {
             bodyLines.Push(line)
         }
+        pos := nextPos
     }
-    if time != "" {
-        entries.Push({time: time, body: JoinLines(bodyLines)})
-    }
+    if entry
+        entry.body := JoinLines(bodyLines)
     return entries
 }
 
@@ -688,18 +818,110 @@ JoinLines(lines) {
     return out
 }
 
-WriteNotes(entries) {
-    global NOTES_FILE
-    content := "# 快速笔记`n"
-    for e in entries {
-        content .= "`n## " e.time "`n" e.body "`n"
+UpdateNote(target, replacement) {
+    global NOTES_FILE, NOTE_HEADING
+    snapshot := target.snapshot
+    path := snapshot.path
+    if path != NOTES_FILE
+        throw Error("笔记目录已变更。请从列表重新打开要操作的笔记。")
+    ; OPEN_EXISTING。持有写访问权并拒绝其他写入，允许原子替换所需的删除访问。
+    guard := DllCall("CreateFileW", "Str", path, "UInt", 0xC0000000, "UInt", 5,
+        "Ptr", 0, "UInt", 3, "UInt", 0, "Ptr", 0, "Ptr")
+    if guard = -1
+        throw Error("无法打开笔记文件进行更新。请确认文件仍存在且未被其他程序占用。")
+    try {
+        reader := FileOpen(path, "r", "UTF-8")
+        try {
+            encoding := reader.Pos = 0 ? "UTF-8-RAW" : reader.Encoding
+            current := reader.Read()
+        } finally {
+            reader.Close()
+        }
+        original := snapshot.text
+        boundary := StrLen(original) + 1
+        appended := SubStr(current, boundary)
+        ; 只有在旧内容完整保留且尾部从新笔记标题开始时，才能安全沿用旧位置。
+        appendOnly := (SubStr(original, -1) = "`n" || RegExMatch(appended, "^\r?\n"))
+            && RegExMatch(appended, "^(?:\r?\n)*" NOTE_HEADING "(?:\r?\n|$)")
+        if !(SubStr(current, 1, boundary - 1) == original) || (appended != "" && !appendOnly)
+            throw Error("笔记文件已有其他修改，本次未写入。请刷新列表后重新打开笔记。")
+
+        entry := target.entry
+        head := SubStr(current, 1, (replacement = "" ? entry.start : entry.bodyStart) - 1)
+        if replacement != "" {
+            heading := SubStr(current, entry.start, entry.bodyStart - entry.start)
+            eol := SubStr(heading, -2) = "`r`n" ? "`r`n" : "`n"
+            if SubStr(heading, -1) != "`n"
+                head .= eol
+            head .= StrReplace(StrReplace(replacement, "`r`n", "`n"), "`n", eol) . eol
+            if entry.end < boundary
+                head .= eol
+        }
+        WriteNotes(path, current, head . SubStr(current, entry.end), encoding)
+    } finally {
+        DllCall("CloseHandle", "Ptr", guard)
     }
-    f := FileOpen(NOTES_FILE, "w", "UTF-8")
-    f.Write(content)
-    f.Close()
 }
 
-PreviewText(body) {
+WriteNotes(path, previous, content, encoding) {
+    SplitPath(path, , &dir)
+    tempName := Buffer(520, 0)
+    if !DllCall("GetTempFileNameW", "Str", dir, "Str", "nts", "UInt", 0, "Ptr", tempName, "UInt")
+        throw Error("无法在笔记目录创建临时文件。")
+    temp := StrGet(tempName, "UTF-16")
+    backup := temp ".bak"
+    preserveTemp := false
+    try {
+        file := FileOpen(temp, "w", encoding)
+        try file.Write(content)
+        finally file.Close()
+        if !(FileRead(temp, "UTF-8") == content)
+            throw Error("临时文件校验失败。")
+        if !(FileRead(path, "UTF-8") == previous)
+            throw Error("笔记文件已有其他修改，本次未写入。请刷新列表后重新打开笔记。")
+        if !ReplaceNotesFile(path, temp, backup) {
+            if FileExist(backup) && !FileExist(path)
+                try FileMove(backup, path)
+            suffix := FileExist(backup) ? "`n原文件保留在 " backup : ""
+            throw Error("未能替换笔记文件，请检查文件权限后重试。" suffix)
+        }
+        ; 外部编辑器也可能通过重命名换入文件。核对实际被换下的版本，保留冲突数据。
+        try unchanged := FileRead(backup, "UTF-8") == previous
+        catch OSError
+            throw Error("无法校验替换前的文件，原文件保留在 " backup)
+        if !unchanged {
+            if FileRead(path, "UTF-8") == content && ReplaceNotesFile(path, backup, temp) {
+                preserveTemp := true
+                try restored := FileRead(temp, "UTF-8") == content
+                catch OSError
+                    restored := false
+                if !restored
+                    throw Error("检测到同时更新，两个版本分别保留在笔记文件和 " temp)
+                preserveTemp := false
+                throw Error("检测到外部修改，已保留外部版本。请刷新列表后重新打开笔记。")
+            }
+            throw Error("检测到同时更新，外部版本保留在 " backup)
+        }
+        try FileDelete(backup)
+    } finally {
+        if !preserveTemp
+            try FileDelete(temp)
+    }
+}
+
+ReplaceNotesFile(path, replacement, backup) {
+    return DllCall("ReplaceFileW", "Str", path, "Str", replacement, "Str", backup,
+        "UInt", 0, "Ptr", 0, "Ptr", 0, "Int")
+}
+
+PreviewText(body, match := 0, matchLength := 0) {
+    if match {
+        start := Max(1, match - Max(0, Min(14, 50 - matchLength)))
+        excerpt := SubStr(body, start, Max(50, matchLength))
+        preview := Trim(StrReplace(StrReplace(excerpt, "`n", " "), "`t", " "))
+        return (start > 1 ? "…" : "") . preview
+            . (start + StrLen(excerpt) <= StrLen(body) ? "…" : "")
+    }
     lines := StrSplit(body, "`n")
     for line in lines {
         line := Trim(line)
